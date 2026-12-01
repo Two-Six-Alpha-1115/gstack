@@ -1,0 +1,337 @@
+#!/usr/bin/env bun
+/**
+ * gstack-results — local SQLite results store for scraped datasets.
+ *
+ * Saved browser-skills write into the store on a schedule; analyses read the
+ * stored tables in milliseconds and never wait on a scrape.
+ *
+ * Subcommands:
+ *   add <name> --skill <skill> [--arg k=v]... [--rows <path>] [--ttl 24h] [--every 6h] [--timeout 300s] [--allow-empty]
+ *   add <name> --cmd '["bun","run","x.ts"]' [...same options]
+ *   add <name> --manual                        — fed only by `ingest`
+ *   rm <name>
+ *   list [--json]                              — datasets with state, age, row count
+ *   get <name> [--json|--csv] [--limit N] [--refresh-if-stale]
+ *   query "<sql>" [--json]                     — read-only SQL over ds_<name> views
+ *   refresh <name> | --due | --all             — run scrapers (cron calls --due)
+ *   ingest <name> [--file payload.json]        — store a JSON payload (stdin by default)
+ *   history <name> [--json]                    — recent refresh attempts
+ *   schedule [--every 15m]                     — print the cron / launchd line for --due
+ *
+ * States: warm | stale | stale-fallback | missing (see lib/results-store.ts).
+ * Exit codes: 0 ok, 1 usage/error, 2 refresh failed, 3 no good copy (missing).
+ *
+ * Store: $GSTACK_HOME/results/results.db (override with GSTACK_RESULTS_DB).
+ */
+
+import { readFileSync } from 'fs';
+import {
+  openStore,
+  addDataset,
+  removeDataset,
+  listDatasets,
+  getDataset,
+  readDataset,
+  queryStore,
+  refreshDataset,
+  refreshDue,
+  ingestPayload,
+  datasetState,
+  storePath,
+  StoreMissingError,
+  type SourceKind,
+  type RefreshResult,
+} from '../lib/results-store';
+import { parseDuration, formatDuration, DEFAULT_EVERY_MS, viewName } from '../scripts/results-store-spec';
+
+interface Parsed {
+  cmd: string;
+  positional: string[];
+  flags: Record<string, string | true>;
+  multi: Record<string, string[]>;
+}
+
+const MULTI_FLAGS = new Set(['arg']);
+
+export function parseArgs(argv: string[]): Parsed {
+  const [cmd = 'help', ...rest] = argv.slice(2);
+  const positional: string[] = [];
+  const flags: Record<string, string | true> = {};
+  const multi: Record<string, string[]> = {};
+  const VALUE_FLAGS = new Set(['skill', 'cmd', 'arg', 'rows', 'ttl', 'every', 'timeout', 'limit', 'file']);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (!a.startsWith('--')) { positional.push(a); continue; }
+    let key = a.slice(2);
+    let val: string | true = true;
+    const eq = key.indexOf('=');
+    if (eq >= 0) { val = key.slice(eq + 1); key = key.slice(0, eq); }
+    else if (VALUE_FLAGS.has(key) && i + 1 < rest.length) { val = rest[++i]; }
+    if (MULTI_FLAGS.has(key) && typeof val === 'string') (multi[key] ??= []).push(val);
+    else flags[key] = val;
+  }
+  return { cmd, positional, flags, multi };
+}
+
+function durationFlag(v: string | true | undefined, name: string): number | undefined {
+  if (v === undefined) return undefined;
+  if (v === true) throw new Error(`--${name} needs a value like 15m, 6h, 7d`);
+  const ms = parseDuration(v);
+  if (ms == null) throw new Error(`--${name}: can't parse "${v}" (use 90s, 15m, 6h, 7d)`);
+  return ms;
+}
+
+function die(msg: string, code = 1): never {
+  process.stderr.write(msg.endsWith('\n') ? msg : msg + '\n');
+  process.exit(code);
+}
+
+function age(ms: number | null): string {
+  return ms == null ? '—' : `${formatDuration(ms)} ago`;
+}
+
+// ─── Commands ───────────────────────────────────────────────────
+
+function cmdAdd(p: Parsed): void {
+  const name = p.positional[0];
+  if (!name) die('Usage: gstack-results add <name> (--skill <skill> | --cmd <json-argv> | --manual) [options]');
+  let kind: SourceKind;
+  let source = '';
+  if (typeof p.flags.skill === 'string') { kind = 'browser-skill'; source = p.flags.skill; }
+  else if (typeof p.flags.cmd === 'string') { kind = 'command'; source = p.flags.cmd; }
+  else if (p.flags.manual) kind = 'manual';
+  else die('add needs one of --skill <skill>, --cmd \'["argv",...]\', or --manual');
+
+  const args = p.multi.arg ? p.multi.arg.flatMap((kv) => ['--arg', kv]) : undefined;
+  const every = p.flags.every === true ? DEFAULT_EVERY_MS : durationFlag(p.flags.every, 'every');
+  const timeoutMs = durationFlag(p.flags.timeout, 'timeout');
+  const db = openStore();
+  const ds = addDataset(db, {
+    name,
+    kind,
+    source,
+    args,
+    rowsPath: typeof p.flags.rows === 'string' ? p.flags.rows : undefined,
+    ttlMs: durationFlag(p.flags.ttl, 'ttl'),
+    everyMs: every,
+    timeoutS: timeoutMs ? Math.ceil(timeoutMs / 1000) : undefined,
+    allowEmpty: p.flags['allow-empty'] ? true : undefined,
+  });
+  const cadence = ds.every_ms ? `every ${formatDuration(ds.every_ms)}` : 'on demand';
+  process.stdout.write(
+    `Registered "${ds.name}" (${ds.source_kind}${ds.source && kind !== 'command' ? `: ${ds.source}` : ''}), ` +
+    `TTL ${formatDuration(ds.ttl_ms)}, refresh ${cadence}.\n` +
+    `Query it as ${viewName(ds.name)} after the first refresh: gstack-results refresh ${ds.name}\n`,
+  );
+}
+
+function cmdRm(p: Parsed): void {
+  const name = p.positional[0];
+  if (!name) die('Usage: gstack-results rm <name>');
+  const db = openStore();
+  if (!removeDataset(db, name)) die(`Unknown dataset "${name}"`);
+  process.stdout.write(`Removed "${name}" and its stored runs.\n`);
+}
+
+function cmdList(p: Parsed): void {
+  let db;
+  try { db = openStore({ readonly: true }); }
+  catch (err) {
+    if (err instanceof StoreMissingError) { process.stdout.write(p.flags.json ? '[]\n' : 'No datasets yet.\n'); return; }
+    throw err;
+  }
+  const now = Date.now();
+  const rows = listDatasets(db).map((ds) => {
+    const count = ds.current_run_id == null ? 0
+      : ((db.query('SELECT row_count FROM runs WHERE id = ?').get(ds.current_run_id) as { row_count: number } | null)?.row_count ?? 0);
+    return {
+      name: ds.name,
+      view: viewName(ds.name),
+      kind: ds.source_kind,
+      source: ds.source,
+      state: datasetState(ds, now),
+      rows: count,
+      refreshed_at: ds.last_refresh,
+      age_ms: ds.last_refresh == null ? null : now - ds.last_refresh,
+      ttl_ms: ds.ttl_ms,
+      every_ms: ds.every_ms,
+      last_error: ds.last_error,
+    };
+  });
+  if (p.flags.json) { process.stdout.write(JSON.stringify(rows, null, 2) + '\n'); return; }
+  if (rows.length === 0) { process.stdout.write('No datasets yet. Add one: gstack-results add <name> --skill <skill> --every 6h\n'); return; }
+  const header = ['DATASET', 'STATE', 'ROWS', 'REFRESHED', 'TTL', 'CADENCE', 'SOURCE'];
+  const table = rows.map((r) => [
+    r.name, r.state, String(r.rows), age(r.age_ms), formatDuration(r.ttl_ms),
+    r.every_ms ? formatDuration(r.every_ms) : 'manual', r.kind === 'command' ? 'command' : r.source || r.kind,
+  ]);
+  const widths = header.map((h, i) => Math.max(h.length, ...table.map((row) => row[i].length)));
+  const fmt = (row: string[]) => row.map((c, i) => c.padEnd(widths[i])).join('  ').trimEnd();
+  process.stdout.write([fmt(header), ...table.map(fmt)].join('\n') + '\n');
+  for (const r of rows.filter((x) => x.state === 'stale-fallback')) {
+    process.stdout.write(`  ! ${r.name}: last refresh failed: ${(r.last_error ?? '').split('\n')[0].slice(0, 200)}\n`);
+  }
+}
+
+function cmdGet(p: Parsed): void {
+  const name = p.positional[0];
+  if (!name) die('Usage: gstack-results get <name> [--json|--csv] [--limit N] [--refresh-if-stale]');
+  const limit = typeof p.flags.limit === 'string' ? parseInt(p.flags.limit, 10) : undefined;
+
+  if (p.flags['refresh-if-stale']) {
+    const db = openStore();
+    const ds = getDataset(db, name);
+    if (!ds) die(`Unknown dataset "${name}"`);
+    if (datasetState(ds) !== 'warm' && ds.source_kind !== 'manual') {
+      const r = refreshDataset(db, name);
+      if (r.outcome === 'failed') process.stderr.write(`gstack-results: refresh failed, serving last good copy: ${r.error}\n`);
+    }
+    db.close();
+  }
+
+  let db;
+  try { db = openStore({ readonly: true }); }
+  catch (err) { if (err instanceof StoreMissingError) die(err.message, 3); throw err; }
+  const res = readDataset(db, name, { limit });
+  if (res.state === 'missing') {
+    die(`"${name}" has no stored copy yet${res.lastError ? ` (last refresh failed: ${res.lastError.split('\n')[0]})` : ''}. Run: gstack-results refresh ${name}`, 3);
+  }
+  if (res.state !== 'warm') {
+    process.stderr.write(`gstack-results: "${name}" is ${res.state}, refreshed ${age(res.ageMs)}${res.lastError ? `; last error: ${res.lastError.split('\n')[0]}` : ''}\n`);
+  }
+  if (p.flags.csv) { process.stdout.write(toCsv(res.rows)); return; }
+  if (p.flags.json) {
+    process.stdout.write(JSON.stringify({
+      dataset: res.dataset, state: res.state, refreshed_at: res.refreshedAt, age_ms: res.ageMs,
+      row_count: res.rowCount, rows: res.rows,
+    }) + '\n');
+    return;
+  }
+  process.stdout.write(res.rows.map((r) => JSON.stringify(r)).join('\n') + (res.rows.length ? '\n' : ''));
+}
+
+function cmdQuery(p: Parsed): void {
+  const sql = p.positional.join(' ').trim();
+  if (!sql) die('Usage: gstack-results query "SELECT title, points FROM ds_hn WHERE points > 100"');
+  let db;
+  try { db = openStore({ readonly: true }); }
+  catch (err) { if (err instanceof StoreMissingError) die(err.message, 3); throw err; }
+  const rows = queryStore(db, sql) as Array<Record<string, unknown>>;
+  if (p.flags.json) { process.stdout.write(JSON.stringify(rows) + '\n'); return; }
+  process.stdout.write(toCsv(rows));
+}
+
+function reportRefresh(results: RefreshResult[]): number {
+  let failed = 0;
+  for (const r of results) {
+    if (r.outcome === 'ok') process.stdout.write(`ok      ${r.dataset}: ${r.rowCount} rows in ${formatDuration(r.durationMs)}\n`);
+    else if (r.outcome === 'dedup') process.stdout.write(`skip    ${r.dataset}: another refresh is already running\n`);
+    else { failed++; process.stdout.write(`FAILED  ${r.dataset}: ${(r.error ?? '').split('\n')[0]} (last good copy kept)\n`); }
+  }
+  return failed;
+}
+
+function cmdRefresh(p: Parsed): void {
+  const db = openStore();
+  let results: RefreshResult[];
+  if (p.flags.due) {
+    results = refreshDue(db);
+    if (results.length === 0) { process.stdout.write('Nothing due.\n'); return; }
+  } else if (p.flags.all) {
+    results = listDatasets(db).filter((d) => d.source_kind !== 'manual').map((d) => refreshDataset(db, d.name));
+  } else {
+    const name = p.positional[0];
+    if (!name) die('Usage: gstack-results refresh <name> | --due | --all');
+    results = [refreshDataset(db, name)];
+  }
+  if (reportRefresh(results) > 0) process.exit(2);
+}
+
+function cmdIngest(p: Parsed): void {
+  const name = p.positional[0];
+  if (!name) die('Usage: gstack-results ingest <name> [--file payload.json]   (reads stdin by default)');
+  const text = typeof p.flags.file === 'string' ? readFileSync(p.flags.file, 'utf-8') : readFileSync(0, 'utf-8');
+  const db = openStore();
+  if (!getDataset(db, name)) addDataset(db, { name, kind: 'manual', rowsPath: typeof p.flags.rows === 'string' ? p.flags.rows : null });
+  if (reportRefresh([ingestPayload(db, name, text)]) > 0) process.exit(2);
+}
+
+function cmdHistory(p: Parsed): void {
+  const name = p.positional[0];
+  if (!name) die('Usage: gstack-results history <name>');
+  const db = openStore({ readonly: true });
+  const runs = db.query('SELECT id, started_at, finished_at, status, row_count, error FROM runs WHERE dataset = ? ORDER BY id DESC LIMIT 20').all(name) as Array<any>;
+  if (p.flags.json) { process.stdout.write(JSON.stringify(runs) + '\n'); return; }
+  for (const r of runs) {
+    const when = new Date(r.started_at).toISOString().replace('T', ' ').slice(0, 19);
+    const dur = r.finished_at ? formatDuration(r.finished_at - r.started_at) : '…';
+    process.stdout.write(`${when}  ${r.status.padEnd(6)}  ${String(r.row_count ?? '').padStart(6)} rows  ${dur}${r.error ? '  ' + r.error.split('\n')[0].slice(0, 160) : ''}\n`);
+  }
+}
+
+function cmdSchedule(p: Parsed): void {
+  const every = durationFlag(p.flags.every, 'every') ?? 15 * 60_000;
+  const minutes = Math.max(1, Math.round(every / 60_000));
+  const self = new URL(import.meta.url).pathname;
+  const cronExpr = minutes < 60 ? `*/${minutes} * * * *` : `0 */${Math.max(1, Math.round(minutes / 60))} * * *`;
+  process.stdout.write(
+    `# Check every ${formatDuration(minutes * 60_000)} for datasets whose cadence has elapsed.\n` +
+    `# Each dataset still refreshes only on its own --every; this is just the heartbeat.\n\n` +
+    `# cron (crontab -e):\n${cronExpr} ${self} refresh --due >> ${storePath()}.log 2>&1\n\n` +
+    `# macOS launchd: use StartInterval ${minutes * 60} with ProgramArguments [${self}, refresh, --due]\n`,
+  );
+}
+
+// ─── Output helpers ─────────────────────────────────────────────
+
+export function toCsv(rows: unknown[]): string {
+  const objs = rows.map((r) => (r && typeof r === 'object' && !Array.isArray(r) ? r as Record<string, unknown> : { value: r }));
+  const cols: string[] = [];
+  const seen = new Set<string>();
+  for (const o of objs) for (const k of Object.keys(o)) if (!seen.has(k)) { seen.add(k); cols.push(k); }
+  const cell = (v: unknown) => {
+    if (v == null) return '';
+    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  if (cols.length === 0) return '';
+  return [cols.join(','), ...objs.map((o) => cols.map((c) => cell(o[c])).join(','))].join('\n') + '\n';
+}
+
+const USAGE = `gstack-results — local results store for scraped datasets
+
+  add <name> --skill <skill> [--arg k=v]... [--rows path] [--ttl 24h] [--every 6h] [--timeout 300s] [--allow-empty]
+  add <name> --cmd '["bun","run","scrape.ts"]' [options]     add <name> --manual
+  rm <name>                       list [--json]
+  get <name> [--json|--csv] [--limit N] [--refresh-if-stale]
+  query "<sql>" [--json]          (views: ds_<name>, dashes become underscores)
+  refresh <name> | --due | --all  ingest <name> [--file f.json]
+  history <name>                  schedule [--every 15m]
+
+Reads never wait on a scrape. A failed or empty refresh keeps the last good copy.
+`;
+
+export function main(argv: string[]): void {
+  const p = parseArgs(argv);
+  switch (p.cmd) {
+    case 'add': return cmdAdd(p);
+    case 'rm': return cmdRm(p);
+    case 'list': case 'ls': case 'status': return cmdList(p);
+    case 'get': return cmdGet(p);
+    case 'query': case 'sql': return cmdQuery(p);
+    case 'refresh': return cmdRefresh(p);
+    case 'ingest': return cmdIngest(p);
+    case 'history': return cmdHistory(p);
+    case 'schedule': return cmdSchedule(p);
+    case 'help': case '--help': case '-h': process.stdout.write(USAGE); return;
+    default: die(`Unknown command "${p.cmd}".\n\n${USAGE}`);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    main(process.argv);
+  } catch (err: any) {
+    die(`gstack-results: ${err?.message ?? err}`);
+  }
+}
